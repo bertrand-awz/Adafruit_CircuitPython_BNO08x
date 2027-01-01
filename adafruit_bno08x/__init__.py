@@ -59,9 +59,9 @@ _BNO_CHANNEL_GYRO_ROTATION_VECTOR = const(5)
 _GET_FEATURE_REQUEST = const(0xFE)
 _SET_FEATURE_COMMAND = const(0xFD)
 _GET_FEATURE_RESPONSE = const(0xFC)
-_BASE_TIMESTAMP = const(0xFB)
-
-_TIMESTAMP_REBASE = const(0xFA)
+# Imported by report_queue. CircuitPython can inline and remove private consts.
+_BASE_TIMESTAMP = 0xFB
+_TIMESTAMP_REBASE = 0xFA
 
 _SHTP_REPORT_PRODUCT_ID_RESPONSE = const(0xF8)
 _SHTP_REPORT_PRODUCT_ID_REQUEST = const(0xF9)
