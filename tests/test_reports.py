@@ -152,3 +152,104 @@ class QueueTests(unittest.TestCase):
                 self.imu.read_reports(limit)
         with self.assertRaises(ValueError):
             self.imu.enable_report_queue(0)
+
+
+def base(ticks):
+    return pack("<Bi", 0xFB, ticks)
+
+
+def rebase(ticks):
+    return pack("<Bi", 0xFA, ticks)
+
+
+class TimestampTests(unittest.TestCase):
+    def setUp(self):
+        self.imu = FakeSensor()
+        self.interrupts = []
+
+        def interrupt(channel, sequence):
+            self.interrupts.append((channel, sequence))
+            return 5_000_000_000
+
+        self.imu.enable_report_queue(interrupt_timestamp_ns=interrupt)
+
+    def test_datasheet_example_recovers_sample_times_from_one_interrupt(self):
+        # BNO08x datasheet section 1.3.5.3, Figure 1-36.
+        self.imu.packets.append(
+            packet(base(120), vector(ACCEL, 3, 0), vector(GYRO, 4, 0, delay=17))
+        )
+        a, g = self.imu.read_reports()
+        self.assertEqual(self.interrupts, [(3, 42)])
+        self.assertEqual(a.timestamp_ns, 4_988_000_000)
+        self.assertEqual(g.timestamp_ns, 4_989_700_000)
+        self.assertEqual(g.timestamp_source, "sh2_interrupt")
+
+    def test_sh2_manual_example_and_signed_rebases(self):
+        # SH-2 section 7.2.2. T = 5 s, base = 4 s, rebase = 1.5 s, delay = 1 s.
+        self.imu.packets.append(
+            packet(
+                base(40000),
+                rebase(15000),
+                vector(GYRO, 9, 0, delay=10000, accuracy=2),
+                rebase(-200),
+                vector(GYRO, 10, 0, delay=0x3FFF, accuracy=1),
+                channel=4,
+                sequence=253,
+            )
+        )
+        a, b = self.imu.read_reports()
+        self.assertEqual(self.interrupts, [(4, 253)])
+        self.assertEqual((a.timestamp_ns, a.accuracy), (3_500_000_000, 2))
+        self.assertEqual((b.timestamp_ns, b.accuracy), (4_118_300_000, 1))
+
+    def test_signed_base_and_new_reference_replace_previous_offset(self):
+        self.imu.packets.append(packet(base(-5), vector(ACCEL, 5, 0), base(25), vector(MAG, 99, 0)))
+        reports = self.imu.read_reports()
+        self.assertEqual([r.timestamp_ns for r in reports], [4_997_500_000, 5_000_500_000])
+
+    def test_unavailable_interrupt_uses_one_poll_time_for_the_batch(self):
+        self.imu.enable_report_queue(interrupt_timestamp_ns=lambda *_: None)
+        self.imu._handle_packet(
+            packet(base(50), vector(MAG, 1, 16), vector(ACCEL, 7, 256, delay=20)),
+            host_ns=20_000_000,
+        )
+        a, b = self.imu.read_reports(0)
+        self.assertEqual((a.timestamp_ns, b.timestamp_ns), (15_000_000, 17_000_000))
+        self.assertEqual(a.timestamp_source, "sh2_poll")
+
+    def test_absent_overflowed_or_impossible_base_falls_back_to_host_time(self):
+        for timing in (b"", rebase(12), base(0x7FFFFFFF) + rebase(5), base(60000)):
+            self.imu._handle_packet(packet(base(100), vector(GYRO, 1, 0)), host_ns=6_000_000_000)
+            self.imu._handle_packet(packet(timing, vector(ACCEL, 2, 0)), host_ns=7_000_000_000)
+            _, sample = self.imu.read_reports(0)
+            self.assertEqual(
+                (sample.timestamp_ns, sample.timestamp_source), (7_000_000_000, "host")
+            )
+
+    def test_chronological_drain_across_overlapping_batches_preserves_ties(self):
+        self.imu.packets.extend(
+            [
+                packet(base(100), vector(ACCEL, 11, 0, delay=35), vector(MAG, 2, 0, delay=10)),
+                packet(base(150), vector(GYRO, 3, 0, delay=60), channel=4),
+            ]
+        )
+        reports = self.imu.read_reports(2)
+        self.assertEqual([r.report_id for r in reports], [MAG, GYRO, ACCEL])
+        self.assertEqual(reports[0].timestamp_ns, reports[1].timestamp_ns)
+        self.assertLess(reports[1].timestamp_ns, reports[2].timestamp_ns)
+
+    def test_overflow_keeps_newest_even_if_older_packet_arrives_last(self):
+        self.imu.enable_report_queue(capacity=2)
+        for seq, delta in enumerate((20, 10, 60, 15)):
+            self.imu._handle_packet(packet(base(delta), vector(MAG, seq, 0)), host_ns=100_000_000)
+        self.assertEqual([r.sequence for r in self.imu.read_reports(0)], [3, 1])
+        self.assertEqual(self.imu.dropped_report_count, 2)
+
+    def test_invalid_interrupt_sources_are_rejected(self):
+        with self.assertRaises(TypeError):
+            self.imu.enable_report_queue(interrupt_timestamp_ns=3)
+        for value in (True, -1, 1.75):
+            self.imu.enable_report_queue(interrupt_timestamp_ns=lambda *_, v=value: v)
+            self.imu.packets.append(packet(base(0), vector(ACCEL, 1, 0)))
+            with self.assertRaisesRegex(ValueError, "timestamp"):
+                self.imu.read_reports()

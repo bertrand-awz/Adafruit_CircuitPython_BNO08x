@@ -41,7 +41,7 @@ from .debug import channels, reports
 
 # For IDE type recognition
 try:
-    from typing import Any, Optional
+    from typing import Any, Callable, Optional
 
     from digitalio import DigitalInOut
 except ImportError:
@@ -516,16 +516,25 @@ class BNO08X:
         else:
             raise RuntimeError("Could not read ID")
 
-    def enable_report_queue(self, capacity: int = 32) -> None:
+    def enable_report_queue(
+        self,
+        capacity: int = 32,
+        *,
+        interrupt_timestamp_ns: Optional[Callable[[int, int], Optional[int]]] = None,
+    ) -> None:
         """Start buffering individual calibrated acceleration, gyro and magnetic reports.
 
         Call ``enable_feature`` for the desired sensors separately. Enabling the
         queue again clears pending reports and the overflow counter. Requires
         ``time.monotonic_ns()``. The queue is disabled by default.
+
+        The optional ``interrupt_timestamp_ns(channel, packet_sequence)`` callback
+        should return the previously captured monotonic HINT assertion time for
+        this input packet, or ``None`` to estimate using the host polling time.
         """
         from .report_queue import _ReportQueue  # noqa: PLC0415
 
-        self._report_queue = _ReportQueue(capacity)
+        self._report_queue = _ReportQueue(capacity, interrupt_timestamp_ns)
 
     def disable_report_queue(self) -> None:
         """Discard pending reports and stop buffering without disabling sensors."""
@@ -539,8 +548,9 @@ class BNO08X:
     def read_reports(self, max_packets: int = 1) -> list:
         """Poll at most ``max_packets`` packets and drain all buffered sensor reports.
 
-        Returns an empty list if no reports are pending. Pass zero to drain
-        without touching the bus, including after a legacy property read.
+        Returns a list of `adafruit_bno08x.report_queue.SensorReport` objects,
+        oldest timestamp first, or an empty list. Pass zero to drain without
+        touching the bus, including after a legacy property read.
         """
         if self._report_queue is None:
             raise RuntimeError("Call enable_report_queue() before read_reports()")
@@ -867,7 +877,7 @@ class BNO08X:
         }:
             queue = None
         if queue is not None:
-            queue.start_packet(host_ns)
+            queue.start_packet(packet.header, host_ns)
         # Repeated reports update the cache in wire order, newest last.
         for report_id, report_bytes in batch:
             self._process_report(report_id, report_bytes)
