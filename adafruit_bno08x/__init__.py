@@ -500,6 +500,7 @@ class BNO08X:
         self._id_read = False
         # for saving the most recent reading when decoding several packets
         self._readings: dict[int, Any] = {}
+        self._report_queue = None
         self.initialize()
 
     def initialize(self) -> None:
@@ -514,6 +515,39 @@ class BNO08X:
                 time.sleep(0.5)
         else:
             raise RuntimeError("Could not read ID")
+
+    def enable_report_queue(self, capacity: int = 32) -> None:
+        """Start buffering individual calibrated acceleration, gyro and magnetic reports.
+
+        Call ``enable_feature`` for the desired sensors separately. Enabling the
+        queue again clears pending reports and the overflow counter. Requires
+        ``time.monotonic_ns()``. The queue is disabled by default.
+        """
+        from .report_queue import _ReportQueue  # noqa: PLC0415
+
+        self._report_queue = _ReportQueue(capacity)
+
+    def disable_report_queue(self) -> None:
+        """Discard pending reports and stop buffering without disabling sensors."""
+        self._report_queue = None
+
+    @property
+    def dropped_report_count(self) -> int:
+        """Number of reports evicted by this queue since it was enabled."""
+        return self._report_queue.dropped if self._report_queue is not None else 0
+
+    def read_reports(self, max_packets: int = 1) -> list:
+        """Poll at most ``max_packets`` packets and drain all buffered sensor reports.
+
+        Returns an empty list if no reports are pending. Pass zero to drain
+        without touching the bus, including after a legacy property read.
+        """
+        if self._report_queue is None:
+            raise RuntimeError("Call enable_report_queue() before read_reports()")
+        if isinstance(max_packets, bool) or not isinstance(max_packets, int) or max_packets < 0:
+            raise ValueError("max_packets must be a non-negative integer")
+        self._process_available_packets(max_packets=max_packets)
+        return self._report_queue.drain()
 
     @property
     def magnetic(self) -> Optional[tuple[float, float, float]]:
@@ -767,22 +801,18 @@ class BNO08X:
     ############### private/helper methods ###############
     # # decorator?
     def _process_available_packets(self, max_packets: Optional[int] = None) -> None:
-        processed_count = 0
-        while self._data_ready:
-            if max_packets and processed_count > max_packets:
-                return
-            # print("reading a packet")
+        # Check the limit first. Testing data readiness can itself perform I/O.
+        while max_packets is None or max_packets > 0:
+            if not self._data_ready:
+                break
+            if max_packets is not None:
+                max_packets -= 1
+            host_ns = time.monotonic_ns() if self._report_queue is not None else None
             try:
                 new_packet = self._read_packet()
             except PacketError:
                 continue
-            self._handle_packet(new_packet)
-            processed_count += 1
-            self._dbg("")
-            # print("Processed", processed_count, "packets")
-            self._dbg("")
-        self._dbg("")
-        self._dbg(" ** DONE! **")
+            self._handle_packet(new_packet, host_ns)
 
     def _wait_for_packet_type(
         self, channel_number: int, report_id: Optional[int] = None, timeout: float = 5.0
@@ -828,10 +858,21 @@ class BNO08X:
         seq = new_packet.header.sequence_number
         self._sequence_number[channel] = seq
 
-    def _handle_packet(self, packet: Packet) -> None:
+    def _handle_packet(self, packet: Packet, host_ns: Optional[int] = None) -> None:
+        batch = _separate_batch(packet)
+        queue = self._report_queue
+        if packet.channel_number not in {
+            _BNO_CHANNEL_INPUT_SENSOR_REPORTS,
+            _BNO_CHANNEL_WAKE_INPUT_SENSOR_REPORTS,
+        }:
+            queue = None
+        if queue is not None:
+            queue.start_packet(host_ns)
         # Repeated reports update the cache in wire order, newest last.
-        for report_id, report_bytes in _separate_batch(packet):
+        for report_id, report_bytes in batch:
             self._process_report(report_id, report_bytes)
+            if queue is not None:
+                queue.record(report_bytes, self._readings.get(report_id))
 
     def _handle_control_report(self, report_id: int, report_bytes: bytearray) -> None:
         if report_id == _SHTP_REPORT_PRODUCT_ID_RESPONSE:
