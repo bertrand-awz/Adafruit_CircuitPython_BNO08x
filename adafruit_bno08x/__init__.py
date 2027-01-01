@@ -362,9 +362,11 @@ def _report_length(report_id: int) -> int:
     return _REPORT_LENGTHS[report_id]
 
 
-def _separate_batch(packet: Packet, report_slices: list[Any]) -> None:
-    # get first report id, loop up its report length
-    # read that many bytes, parse them
+def _separate_batch(packet: Packet) -> list[tuple[int, bytearray]]:
+    """Validate the full packet before updating any sensor readings."""
+    if len(packet.data) != packet.header.data_length:
+        raise PacketError("Truncated SHTP packet")
+    report_slices = []
     next_byte_index = 0
     while next_byte_index < packet.header.data_length:
         report_id = packet.data[next_byte_index]
@@ -379,8 +381,9 @@ def _separate_batch(packet: Packet, report_slices: list[Any]) -> None:
         # add a slice to the list that was passed in
         report_slice = packet.data[next_byte_index : next_byte_index + required_bytes]
 
-        report_slices.append([report_slice[0], report_slice])
+        report_slices.append((report_id, report_slice))
         next_byte_index += required_bytes
+    return report_slices
 
 
 class Packet:
@@ -484,7 +487,6 @@ class BNO08X:
         self._dbg("********** __init__ *************")
         self._data_buffer: bytearray = bytearray(DATA_BUFFER_SIZE)
         self._command_buffer: bytearray = bytearray(12)
-        self._packet_slices: list[Any] = []
 
         # TODO: this is wrong there should be one per channel per direction
         self._sequence_number: list[int] = [0, 0, 0, 0, 0, 0]
@@ -827,14 +829,9 @@ class BNO08X:
         self._sequence_number[channel] = seq
 
     def _handle_packet(self, packet: Packet) -> None:
-        # split out reports first
-        try:
-            _separate_batch(packet, self._packet_slices)
-            while len(self._packet_slices) > 0:
-                self._process_report(*self._packet_slices.pop())
-        except Exception as error:
-            print(packet)
-            raise error
+        # Repeated reports update the cache in wire order, newest last.
+        for report_id, report_bytes in _separate_batch(packet):
+            self._process_report(report_id, report_bytes)
 
     def _handle_control_report(self, report_id: int, report_bytes: bytearray) -> None:
         if report_id == _SHTP_REPORT_PRODUCT_ID_RESPONSE:
@@ -924,9 +921,6 @@ class BNO08X:
         sensor_data, accuracy = _parse_sensor_report_data(report_bytes)
         if report_id == BNO_REPORT_MAGNETOMETER:
             self._magnetometer_accuracy = accuracy
-        # TODO: FIXME; Sensor reports are batched in a LIFO which means that multiple reports
-        # for the same type will end with the oldest/last being kept and the other
-        # newer reports thrown away
         self._readings[report_id] = sensor_data
 
     # TODO: Make this a Packet creation
