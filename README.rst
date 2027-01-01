@@ -67,7 +67,7 @@ Usage Example
     from adafruit_bno08x.i2c import BNO08X_I2C
     from adafruit_bno08x import BNO_REPORT_ACCELEROMETER
 
-    REPORT_INTERVAL = const(100000) # 100 Hz
+    REPORT_INTERVAL = const(10000)  # 100 Hz
     i2c = busio.I2C(board.SCL, board.SDA)
     bno = BNO08X_I2C(i2c)
     bno.enable_feature(BNO_REPORT_ACCELEROMETER, REPORT_INTERVAL)
@@ -75,6 +75,26 @@ Usage Example
     while True:
         accel_x, accel_y, accel_z = bno.acceleration
         print("X: %0.6f  Y: %0.6f Z: %0.6f  m/s^2" % (accel_x, accel_y, accel_z))
+
+Timestamped reports in this fork
+================================
+
+Install this checkout with ``python -m pip install .`` to use the optional queue.
+The upstream PyPI release 1.3.4 predates this feature. Existing properties such
+as ``bno.acceleration``, ``bno.gyro`` and ``bno.magnetic`` still return XYZ tuples.
+
+.. code-block:: python3
+
+    bno.enable_report_queue(capacity=64)
+    bno.enable_feature(BNO_REPORT_ACCELEROMETER, 10000)
+    for sample in bno.read_reports(max_packets=4):
+        print(sample.sequence, sample.timestamp_ns, sample.timestamp_source, sample.values)
+
+The queue returns calibrated accelerometer, gyroscope and magnetometer samples
+in timestamp order within each drain. It uses a monotonic polling reference
+unless you supply a captured interrupt timestamp. See
+``docs/timestamped_reports.rst`` for timing sources and overflow behavior, and
+``examples/bno08x_timestamped_reports.py`` for a complete I2C loop.
 
 Documentation
 =============
