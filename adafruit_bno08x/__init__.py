@@ -880,9 +880,7 @@ class BNO08X:
             queue.start_packet(packet.header, host_ns)
         # Repeated reports update the cache in wire order, newest last.
         for report_id, report_bytes in batch:
-            self._process_report(report_id, report_bytes)
-            if queue is not None:
-                queue.record(report_bytes, self._readings.get(report_id))
+            self._process_report(report_id, report_bytes, queue)
 
     def _handle_control_report(self, report_id: int, report_bytes: bytearray) -> None:
         if report_id == _SHTP_REPORT_PRODUCT_ID_RESPONSE:
@@ -931,8 +929,10 @@ class BNO08X:
             else:
                 raise RuntimeError("Unable to save calibration data")
 
-    def _process_report(self, report_id: int, report_bytes: bytearray) -> None:
+    def _process_report(self, report_id: int, report_bytes: bytearray, queue=None) -> None:
         if report_id >= 0xF0:
+            if queue is not None:
+                queue.update_timebase(report_bytes)
             self._handle_control_report(report_id, report_bytes)
             return
         self._dbg("\tProcessing report:", reports[report_id])
@@ -970,6 +970,9 @@ class BNO08X:
             self._readings[BNO_REPORT_ACTIVITY_CLASSIFIER] = activity_classification
             return
         sensor_data, accuracy = _parse_sensor_report_data(report_bytes)
+        if queue is not None and not queue.record(report_bytes, sensor_data):
+            # A delayed sample belongs in the stream, but must not rewind the cache.
+            return
         if report_id == BNO_REPORT_MAGNETOMETER:
             self._magnetometer_accuracy = accuracy
         self._readings[report_id] = sensor_data

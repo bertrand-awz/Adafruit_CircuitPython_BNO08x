@@ -245,6 +245,16 @@ class TimestampTests(unittest.TestCase):
         self.assertEqual([r.sequence for r in self.imu.read_reports(0)], [3, 1])
         self.assertEqual(self.imu.dropped_report_count, 2)
 
+    def test_late_reports_are_delivered_but_do_not_rewind_the_cache(self):
+        self.imu.packets.append(packet(base(10), vector(MAG, 7, 32, accuracy=3)))
+        newest = self.imu.read_reports()[0]
+        self.imu.packets.append(packet(base(20), vector(MAG, 6, 16, accuracy=1), channel=4))
+        delayed = self.imu.read_reports()[0]
+        self.assertLess(delayed.timestamp_ns, newest.timestamp_ns)
+        self.assertEqual(delayed.values, (1, 0, -1))
+        self.assertEqual(self.imu.magnetic, newest.values)
+        self.assertEqual(self.imu.calibration_status, 3)
+
     def test_invalid_interrupt_sources_are_rejected(self):
         with self.assertRaises(TypeError):
             self.imu.enable_report_queue(interrupt_timestamp_ns=3)

@@ -40,6 +40,7 @@ class _ReportQueue:
         self._interrupt_timestamp_ns = interrupt_timestamp_ns
         self.capacity = capacity
         self.pending = []
+        self._latest_ns = {}
         self.dropped = 0
 
     def start_packet(self, header, host_ns):
@@ -58,7 +59,7 @@ class _ReportQueue:
             self._reference_ns = edge_ns
             self._source = "sh2_interrupt"
 
-    def record(self, data, values):
+    def update_timebase(self, data):
         report_id = data[0]
         if report_id == _BASE_TIMESTAMP:
             delta = unpack_from("<i", data, 1)[0]
@@ -66,9 +67,18 @@ class _ReportQueue:
         elif report_id == _TIMESTAMP_REBASE:
             if self._offset_ticks is not None:
                 self._offset_ticks += unpack_from("<i", data, 1)[0]
-        elif report_id in _SENSOR_IDS:
-            timestamp, source = self._timestamp(data)
-            self._insert(SensorReport(report_id, data[1], data[2] & 3, values, timestamp, source))
+
+    def record(self, data, values):
+        """Buffer a calibrated report and return whether to refresh its cached value."""
+        report_id = data[0]
+        if report_id not in _SENSOR_IDS:
+            return True
+        timestamp, source = self._timestamp(data)
+        self._insert(SensorReport(report_id, data[1], data[2] & 3, values, timestamp, source))
+        if timestamp < self._latest_ns.get(report_id, -1):
+            return False
+        self._latest_ns[report_id] = timestamp
+        return True
 
     def _timestamp(self, data):
         if self._offset_ticks is not None:
