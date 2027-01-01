@@ -19,6 +19,7 @@ Table of Contents
     :maxdepth: 3
 
     api
+    timestamped_reports
 
 .. toctree::
     :caption: Tutorials

@@ -41,7 +41,7 @@ from .debug import channels, reports
 
 # For IDE type recognition
 try:
-    from typing import Any, Optional
+    from typing import Any, Callable, Optional
 
     from digitalio import DigitalInOut
 except ImportError:
@@ -59,9 +59,9 @@ _BNO_CHANNEL_GYRO_ROTATION_VECTOR = const(5)
 _GET_FEATURE_REQUEST = const(0xFE)
 _SET_FEATURE_COMMAND = const(0xFD)
 _GET_FEATURE_RESPONSE = const(0xFC)
-_BASE_TIMESTAMP = const(0xFB)
-
-_TIMESTAMP_REBASE = const(0xFA)
+# Imported by report_queue. CircuitPython can inline and remove private consts.
+_BASE_TIMESTAMP = 0xFB
+_TIMESTAMP_REBASE = 0xFA
 
 _SHTP_REPORT_PRODUCT_ID_RESPONSE = const(0xF8)
 _SHTP_REPORT_PRODUCT_ID_REQUEST = const(0xF9)
@@ -362,9 +362,11 @@ def _report_length(report_id: int) -> int:
     return _REPORT_LENGTHS[report_id]
 
 
-def _separate_batch(packet: Packet, report_slices: list[Any]) -> None:
-    # get first report id, loop up its report length
-    # read that many bytes, parse them
+def _separate_batch(packet: Packet) -> list[tuple[int, bytearray]]:
+    """Validate the full packet before updating any sensor readings."""
+    if len(packet.data) != packet.header.data_length:
+        raise PacketError("Truncated SHTP packet")
+    report_slices = []
     next_byte_index = 0
     while next_byte_index < packet.header.data_length:
         report_id = packet.data[next_byte_index]
@@ -379,8 +381,9 @@ def _separate_batch(packet: Packet, report_slices: list[Any]) -> None:
         # add a slice to the list that was passed in
         report_slice = packet.data[next_byte_index : next_byte_index + required_bytes]
 
-        report_slices.append([report_slice[0], report_slice])
+        report_slices.append((report_id, report_slice))
         next_byte_index += required_bytes
+    return report_slices
 
 
 class Packet:
@@ -484,7 +487,6 @@ class BNO08X:
         self._dbg("********** __init__ *************")
         self._data_buffer: bytearray = bytearray(DATA_BUFFER_SIZE)
         self._command_buffer: bytearray = bytearray(12)
-        self._packet_slices: list[Any] = []
 
         # TODO: this is wrong there should be one per channel per direction
         self._sequence_number: list[int] = [0, 0, 0, 0, 0, 0]
@@ -498,6 +500,7 @@ class BNO08X:
         self._id_read = False
         # for saving the most recent reading when decoding several packets
         self._readings: dict[int, Any] = {}
+        self._report_queue = None
         self.initialize()
 
     def initialize(self) -> None:
@@ -512,6 +515,49 @@ class BNO08X:
                 time.sleep(0.5)
         else:
             raise RuntimeError("Could not read ID")
+
+    def enable_report_queue(
+        self,
+        capacity: int = 32,
+        *,
+        interrupt_timestamp_ns: Optional[Callable[[int, int], Optional[int]]] = None,
+    ) -> None:
+        """Start buffering individual calibrated acceleration, gyro and magnetic reports.
+
+        Call ``enable_feature`` for the desired sensors separately. Enabling the
+        queue again clears pending reports and the overflow counter. Requires
+        ``time.monotonic_ns()``. The queue is disabled by default.
+
+        The optional ``interrupt_timestamp_ns(channel, packet_sequence)`` callback
+        should return the previously captured monotonic HINT assertion time for
+        this input packet, or ``None`` to estimate using the host polling time.
+        """
+        from .report_queue import _ReportQueue  # noqa: PLC0415
+
+        self._report_queue = _ReportQueue(capacity, interrupt_timestamp_ns)
+
+    def disable_report_queue(self) -> None:
+        """Discard pending reports and stop buffering without disabling sensors."""
+        self._report_queue = None
+
+    @property
+    def dropped_report_count(self) -> int:
+        """Number of reports evicted by this queue since it was enabled."""
+        return self._report_queue.dropped if self._report_queue is not None else 0
+
+    def read_reports(self, max_packets: int = 1) -> list:
+        """Poll at most ``max_packets`` packets and drain all buffered sensor reports.
+
+        Returns a list of `adafruit_bno08x.report_queue.SensorReport` objects,
+        oldest timestamp first, or an empty list. Pass zero to drain without
+        touching the bus, including after a legacy property read.
+        """
+        if self._report_queue is None:
+            raise RuntimeError("Call enable_report_queue() before read_reports()")
+        if isinstance(max_packets, bool) or not isinstance(max_packets, int) or max_packets < 0:
+            raise ValueError("max_packets must be a non-negative integer")
+        self._process_available_packets(max_packets=max_packets)
+        return self._report_queue.drain()
 
     @property
     def magnetic(self) -> Optional[tuple[float, float, float]]:
@@ -765,22 +811,18 @@ class BNO08X:
     ############### private/helper methods ###############
     # # decorator?
     def _process_available_packets(self, max_packets: Optional[int] = None) -> None:
-        processed_count = 0
-        while self._data_ready:
-            if max_packets and processed_count > max_packets:
-                return
-            # print("reading a packet")
+        # Check the limit first. Testing data readiness can itself perform I/O.
+        while max_packets is None or max_packets > 0:
+            if not self._data_ready:
+                break
+            if max_packets is not None:
+                max_packets -= 1
+            host_ns = time.monotonic_ns() if self._report_queue is not None else None
             try:
                 new_packet = self._read_packet()
             except PacketError:
                 continue
-            self._handle_packet(new_packet)
-            processed_count += 1
-            self._dbg("")
-            # print("Processed", processed_count, "packets")
-            self._dbg("")
-        self._dbg("")
-        self._dbg(" ** DONE! **")
+            self._handle_packet(new_packet, host_ns)
 
     def _wait_for_packet_type(
         self, channel_number: int, report_id: Optional[int] = None, timeout: float = 5.0
@@ -826,15 +868,19 @@ class BNO08X:
         seq = new_packet.header.sequence_number
         self._sequence_number[channel] = seq
 
-    def _handle_packet(self, packet: Packet) -> None:
-        # split out reports first
-        try:
-            _separate_batch(packet, self._packet_slices)
-            while len(self._packet_slices) > 0:
-                self._process_report(*self._packet_slices.pop())
-        except Exception as error:
-            print(packet)
-            raise error
+    def _handle_packet(self, packet: Packet, host_ns: Optional[int] = None) -> None:
+        batch = _separate_batch(packet)
+        queue = self._report_queue
+        if packet.channel_number not in {
+            _BNO_CHANNEL_INPUT_SENSOR_REPORTS,
+            _BNO_CHANNEL_WAKE_INPUT_SENSOR_REPORTS,
+        }:
+            queue = None
+        if queue is not None:
+            queue.start_packet(packet.header, host_ns)
+        # Repeated reports update the cache in wire order, newest last.
+        for report_id, report_bytes in batch:
+            self._process_report(report_id, report_bytes, queue)
 
     def _handle_control_report(self, report_id: int, report_bytes: bytearray) -> None:
         if report_id == _SHTP_REPORT_PRODUCT_ID_RESPONSE:
@@ -883,8 +929,10 @@ class BNO08X:
             else:
                 raise RuntimeError("Unable to save calibration data")
 
-    def _process_report(self, report_id: int, report_bytes: bytearray) -> None:
+    def _process_report(self, report_id: int, report_bytes: bytearray, queue=None) -> None:
         if report_id >= 0xF0:
+            if queue is not None:
+                queue.update_timebase(report_bytes)
             self._handle_control_report(report_id, report_bytes)
             return
         self._dbg("\tProcessing report:", reports[report_id])
@@ -922,11 +970,11 @@ class BNO08X:
             self._readings[BNO_REPORT_ACTIVITY_CLASSIFIER] = activity_classification
             return
         sensor_data, accuracy = _parse_sensor_report_data(report_bytes)
+        if queue is not None and not queue.record(report_bytes, sensor_data):
+            # A delayed sample belongs in the stream, but must not rewind the cache.
+            return
         if report_id == BNO_REPORT_MAGNETOMETER:
             self._magnetometer_accuracy = accuracy
-        # TODO: FIXME; Sensor reports are batched in a LIFO which means that multiple reports
-        # for the same type will end with the oldest/last being kept and the other
-        # newer reports thrown away
         self._readings[report_id] = sensor_data
 
     # TODO: Make this a Packet creation
